@@ -1,15 +1,19 @@
-// RTC client instance
-let client = null;
+// RTC client instances
+let client = null; // Main client for camera/mic
+let screenClient = null; // Second client for screenshare/div share
 
 // Declare variables for the local tracks
 let localAudioTrack = null; 
 let localVideoTrack = null; 
+let localScreenTrack = null; // Screen share track
 let remoteUsers = {};
 let isJoined = false;
 let isMuted = false;
 let isVideoMuted = false;
 let isCapturing = false;
 let isVideoCapturing = false;
+let isScreenSharing = false; // Screen sharing state
+let isDivSharing = false; // Div sharing state (mutually exclusive with screenshare)
 let cameraDevices = new Map(); // Store camera devices with their IDs and names
 let microphoneDevices = new Map(); // Store microphone devices with their IDs and names
 let myAgentsId = null;
@@ -173,6 +177,27 @@ function initializeClient() {
     setupEventListeners();
 }
 
+// Initialize the screenshare client
+function initializeScreenClient() {
+    if (!screenClient) {
+        screenClient = AgoraRTC.createClient({ mode: "rtc", codec: "vp9" });
+        setupScreenClientEventListeners();
+    }
+}
+
+// Setup event listeners for screen client
+function setupScreenClientEventListeners() {
+    // Screen client only subscribes to video tracks, not audio
+    screenClient.on("user-published", async (user, mediaType) => {
+        // Only subscribe to video tracks, ignore audio
+        if (mediaType === "video") {
+            await screenClient.subscribe(user, mediaType);
+            playRemoteVideo(user);
+        }
+        // Explicitly do not subscribe to audio tracks
+    });
+}
+
 // Handle client events
 function setupEventListeners() {
 
@@ -333,10 +358,12 @@ function updateButtonStates() {
     const muteMicButton = document.getElementById('muteMic');
     const captureCameraButton = document.getElementById('captureCamera');
     const muteCameraButton = document.getElementById('muteCamera');
+    const screenshareButton = document.getElementById('screenshareButton');
+    const shareDivButton = document.getElementById('shareDivButton');
     const aiButton = document.getElementById('aiButton');
     
     // If buttons don't exist yet, return early
-    if (!captureMicButton || !muteMicButton || !captureCameraButton || !muteCameraButton || !aiButton) {
+    if (!captureMicButton || !muteMicButton || !captureCameraButton || !muteCameraButton || !screenshareButton || !shareDivButton || !aiButton) {
         return;
     }
 
@@ -347,11 +374,15 @@ function updateButtonStates() {
     const cameraStatus = captureCameraButton.querySelector('.camera-status');
     const cameraIcon = captureCameraButton.querySelector('svg');
     const muteCameraIcon = muteCameraButton.querySelector('svg');
+    const screenshareStatus = screenshareButton.querySelector('.screenshare-status');
+    const screenshareIcon = screenshareButton.querySelector('svg');
+    const shareDivStatus = shareDivButton.querySelector('.share-div-status');
+    const shareDivIcon = shareDivButton.querySelector('svg');
     const aiStatus = aiButton.querySelector('.ai-status');
     const aiIcon = aiButton.querySelector('svg');
 
     // If any required elements are missing, return early
-    if (!micStatus || !micIcon || !muteMicIcon || !cameraStatus || !cameraIcon || !muteCameraIcon || !aiStatus || !aiIcon) {
+    if (!micStatus || !micIcon || !muteMicIcon || !cameraStatus || !cameraIcon || !muteCameraIcon || !screenshareStatus || !screenshareIcon || !shareDivStatus || !shareDivIcon || !aiStatus || !aiIcon) {
         return;
     }
 
@@ -435,8 +466,40 @@ function updateButtonStates() {
         muteCameraIcon.style.stroke = 'grey';
     }
 
+    // Update screenshare button state
+    if (!isJoined) {
+        screenshareButton.disabled = true;
+        screenshareStatus.className = 'screenshare-status not-joined';
+        screenshareIcon.style.stroke = 'black';
+    } else {
+        screenshareButton.disabled = false;
+        if (isScreenSharing) {
+            screenshareStatus.className = 'screenshare-status sharing';
+            screenshareIcon.style.stroke = 'white';
+        } else {
+            screenshareStatus.className = 'screenshare-status joined';
+            screenshareIcon.style.stroke = 'white';
+        }
+    }
+
+    // Update share div button state
+    if (!isJoined) {
+        shareDivButton.disabled = true;
+        shareDivStatus.className = 'share-div-status not-joined';
+        shareDivIcon.style.stroke = 'black';
+    } else {
+        shareDivButton.disabled = false;
+        if (isDivSharing) {
+            shareDivStatus.className = 'share-div-status sharing';
+            shareDivIcon.style.stroke = 'white';
+        } else {
+            shareDivStatus.className = 'share-div-status joined';
+            shareDivIcon.style.stroke = 'white';
+        }
+    }
+
     // Ensure buttons maintain their scale during state changes
-    [captureMicButton, muteMicButton, captureCameraButton, muteCameraButton, aiButton].forEach(button => {
+    [captureMicButton, muteMicButton, captureCameraButton, muteCameraButton, screenshareButton, shareDivButton, aiButton].forEach(button => {
         if (!button.style.transform) {
             button.style.transform = 'scale(0.6)';
         }
@@ -532,6 +595,256 @@ async function toggleCameraMute() {
         console.error('Error toggling camera mute:', error);
         log('Error toggling camera mute: ' + error.message);
     }
+}
+
+// Handle screenshare toggle
+async function toggleScreenshare() {
+    if (!isJoined) return;
+
+    try {
+        if (isScreenSharing) {
+            // Stop screenshare
+            await stopScreenshare();
+        } else {
+            // Start screenshare - stop div sharing first if active (they're mutually exclusive)
+            if (isDivSharing) {
+                await stopDivShare();
+            }
+            
+            // Initialize screen client if needed
+            initializeScreenClient();
+            
+            // Get channel and app ID
+            const appId = document.getElementById('appId').value;
+            const channelInput = document.getElementById('channel').value;
+            const channelName = channelInput || channel;
+            
+            // Join the screen client to the same channel with a different UID
+            const screenUid = uid + "-screen";
+            await screenClient.join(appId, channelName, null, screenUid);
+            log(`Screen client joined channel as ${screenUid}`);
+            
+            // Create screen video track using Agora
+            localScreenTrack = await AgoraRTC.createScreenVideoTrack({
+                encoderConfig: "1080p_2"
+            });
+            
+            // Publish the screen track on the screen client
+            await screenClient.publish(localScreenTrack);
+            isScreenSharing = true;
+            log('Screen sharing started');
+            
+            // Handle screen track ended (user stops sharing from browser UI)
+            localScreenTrack.on("track-ended", async () => {
+                await stopScreenshare();
+            });
+        }
+        updateButtonStates();
+    } catch (error) {
+        console.error('Error toggling screenshare:', error);
+        log('Error toggling screenshare: ' + error.message);
+        isScreenSharing = false;
+        updateButtonStates();
+    }
+}
+
+// Stop screenshare
+async function stopScreenshare() {
+    if (localScreenTrack) {
+        try {
+            if (screenClient) {
+                await screenClient.unpublish(localScreenTrack);
+            }
+            localScreenTrack.close();
+            localScreenTrack = null;
+        } catch (error) {
+            console.error('Error stopping screenshare:', error);
+        }
+    }
+    
+    // Leave the screen client channel
+    if (screenClient) {
+        try {
+            await screenClient.leave();
+            log('Screen client left channel');
+        } catch (error) {
+            console.error('Error leaving screen client:', error);
+        }
+    }
+    
+    isScreenSharing = false;
+    updateButtonStates();
+    log('Screen sharing stopped');
+}
+
+// Handle div share toggle using Element Capture API
+// Note: Element Capture API is experimental and requires:
+// - Chrome 121+ (desktop only, not available on mobile)
+// - Origin trial token (until feature is fully released)
+// - Feature flag: chrome://flags/#element-capture (if not in origin trial)
+// See: https://groups.google.com/a/chromium.org/g/blink-dev/c/Q7-6SyXn2RU
+async function toggleDivShare() {
+    if (!isJoined) return;
+
+    try {
+        if (isDivSharing) {
+            await stopDivShare();
+        } else {
+            // Get selected div from dropdown
+            const divSelect = document.getElementById('divSelect');
+            const selectedDivId = divSelect.value;
+            
+            if (!selectedDivId) {
+                log('Please select a div to share');
+                return;
+            }
+            
+            const elementToShare = document.getElementById(selectedDivId);
+            if (!elementToShare) {
+                log(`Div with id "${selectedDivId}" not found`);
+                return;
+            }
+            
+            // Stop screenshare first if active (they're mutually exclusive)
+            if (isScreenSharing) {
+                await stopScreenshare();
+            }
+            
+            // Check if Element Capture API is supported
+            if (!('getDisplayMedia' in navigator.mediaDevices)) {
+                log('Screen sharing is not supported in this browser');
+                return;
+            }
+            
+            // Initialize screen client if needed
+            initializeScreenClient();
+            
+            // Get channel and app ID
+            const appId = document.getElementById('appId').value;
+            const channelInput = document.getElementById('channel').value;
+            const channelName = channelInput || channel;
+            
+            // Join the screen client to the same channel with a different UID
+            const screenUid = uid + "-screen";
+            await screenClient.join(appId, channelName, null, screenUid);
+            log(`Screen client joined channel as ${screenUid}`);
+            
+            // First, get display media (tab capture) - required for Element Capture
+            const stream = await navigator.mediaDevices.getDisplayMedia({
+                video: {
+                    displaySurface: 'browser',
+                    logicalSurface: true
+                },
+                audio: false
+            });
+            
+            // Get the video track
+            const videoTrack = stream.getVideoTracks()[0];
+            
+            if (!videoTrack) {
+                log('Failed to get video track from display media');
+                stream.getTracks().forEach(track => track.stop());
+                // Leave screen client if we joined
+                if (screenClient) {
+                    try {
+                        await screenClient.leave();
+                    } catch (error) {
+                        console.error('Error leaving screen client:', error);
+                    }
+                }
+                return;
+            }
+            
+            // Check if Element Capture API is available
+            // The API should be available on the track after getting display media
+            if (videoTrack && typeof videoTrack.captureElement === 'function') {
+                try {
+                    // Use Element Capture API to capture the specific div
+                    await videoTrack.captureElement(elementToShare);
+                    log(`Started sharing div: ${selectedDivId} using Element Capture API`);
+                    
+                    // Create Agora track from the stream
+                    localScreenTrack = AgoraRTC.createCustomVideoTrack({
+                        mediaStreamTrack: videoTrack
+                    });
+                    
+                    // Publish the track on the screen client
+                    await screenClient.publish(localScreenTrack);
+                    isDivSharing = true;
+                    
+                    // Handle track ended
+                    videoTrack.onended = async () => {
+                        await stopDivShare();
+                    };
+                } catch (captureError) {
+                    console.error('Error using Element Capture API:', captureError);
+                    log('Element Capture API error: ' + captureError.message + '. Falling back to regular screen share.');
+                    stream.getTracks().forEach(track => track.stop());
+                    
+                    // Fall back to regular screenshare
+                    localScreenTrack = await AgoraRTC.createScreenVideoTrack({
+                        encoderConfig: "1080p_2"
+                    });
+                    await screenClient.publish(localScreenTrack);
+                    isScreenSharing = true;
+                    
+                    localScreenTrack.on("track-ended", async () => {
+                        await stopScreenshare();
+                    });
+                }
+            } else {
+                // Fallback: Element Capture not supported, use regular screen share
+                log('Element Capture API not supported in this browser. Using regular screen share.');
+                stream.getTracks().forEach(track => track.stop());
+                
+                // Fall back to regular screenshare
+                localScreenTrack = await AgoraRTC.createScreenVideoTrack({
+                    encoderConfig: "1080p_2"
+                });
+                await screenClient.publish(localScreenTrack);
+                isScreenSharing = true;
+                
+                localScreenTrack.on("track-ended", async () => {
+                    await stopScreenshare();
+                });
+            }
+        }
+        updateButtonStates();
+    } catch (error) {
+        console.error('Error toggling div share:', error);
+        log('Error toggling div share: ' + error.message);
+        isDivSharing = false;
+        updateButtonStates();
+    }
+}
+
+// Stop div share
+async function stopDivShare() {
+    if (localScreenTrack) {
+        try {
+            if (screenClient) {
+                await screenClient.unpublish(localScreenTrack);
+            }
+            localScreenTrack.close();
+            localScreenTrack = null;
+        } catch (error) {
+            console.error('Error stopping div share:', error);
+        }
+    }
+    
+    // Leave the screen client channel
+    if (screenClient) {
+        try {
+            await screenClient.leave();
+            log('Screen client left channel');
+        } catch (error) {
+            console.error('Error leaving screen client:', error);
+        }
+    }
+    
+    isDivSharing = false;
+    updateButtonStates();
+    log('Div sharing stopped');
 }
 
 // Create local audio and video tracks
@@ -957,6 +1270,24 @@ function updateUserState(uid, micState, camState) {
 
 // Leave the channel and clean up
 async function leaveChannel() {
+    // Stop screenshare/div share if active
+    if (isScreenSharing) {
+        await stopScreenshare();
+    }
+    if (isDivSharing) {
+        await stopDivShare();
+    }
+    
+    // Close screen client
+    if (screenClient) {
+        try {
+            await screenClient.leave();
+            screenClient = null;
+        } catch (error) {
+            console.error('Error leaving screen client:', error);
+        }
+    }
+    
     // Close local tracks
     if (localAudioTrack) {
         localAudioTrack.close();
@@ -965,6 +1296,10 @@ async function leaveChannel() {
     if (localVideoTrack) {
         localVideoTrack.close();
         localVideoTrack = null;
+    }
+    if (localScreenTrack) {
+        localScreenTrack.close();
+        localScreenTrack = null;
     }
 
     // Remove local video container
@@ -988,6 +1323,8 @@ async function leaveChannel() {
     userState.isMicCapturing = false;
     userState.isCameraMuted = false;
     userState.isCameraCapturing = false;
+    isScreenSharing = false;
+    isDivSharing = false;
     
     // Reset button states
     const captureMicButton = document.getElementById('captureMic');
@@ -1061,6 +1398,13 @@ async function leaveChannel() {
         microphoneSelect.disabled = true;
         microphoneSelect.innerHTML = '<option value="">Select Microphone</option>';
     }
+    
+    // Disable and reset div select
+    const divSelect = document.getElementById('divSelect');
+    if (divSelect) {
+        divSelect.disabled = true;
+        divSelect.value = '';
+    }
 }
 
 // Set up button click handlers
@@ -1100,6 +1444,8 @@ function setupButtonHandlers() {
     document.getElementById("muteMic").onclick = toggleMicrophoneMute;
     document.getElementById("captureCamera").onclick = toggleCameraCapture;
     document.getElementById("muteCamera").onclick = toggleCameraMute;
+    document.getElementById("screenshareButton").onclick = toggleScreenshare;
+    document.getElementById("shareDivButton").onclick = toggleDivShare;
 
     // Add camera select change handler
     const cameraSelect = document.getElementById('cameraSelect');
@@ -1178,7 +1524,7 @@ function setupButtonHandlers() {
     }
 
     // Add hover animations for control buttons
-    const controlButtons = ['captureMic', 'muteMic', 'captureCamera', 'muteCamera', 'aiButton', 'logsToggle'];
+    const controlButtons = ['captureMic', 'muteMic', 'captureCamera', 'muteCamera', 'screenshareButton', 'shareDivButton', 'aiButton', 'logsToggle'];
     controlButtons.forEach(buttonId => {
         const button = document.getElementById(buttonId);
         if (button) {
@@ -1541,6 +1887,12 @@ async function joinChannel() {
         }
         
         if (window.setLeaveButtonState) window.setLeaveButtonState(true);
+
+        // Enable div select after joining
+        const divSelect = document.getElementById('divSelect');
+        if (divSelect) {
+            divSelect.disabled = false;
+        }
 
         // Update button states after successful join
         updateButtonStates();
